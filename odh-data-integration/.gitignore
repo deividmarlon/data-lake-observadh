@@ -1,0 +1,25 @@
+__pycache__/
+__logs__/
+
+*.py[cod]
+
+.ipynb_checkpoints/
+
+venv/
+env/
+
+# gerados em execução: as pastas ficam (.gitkeep), o conteúdo não
+logs/*
+!logs/.gitkeep
+shared/*
+!shared/.gitkeep
+ambiente-vazio/logs/*
+!ambiente-vazio/logs/.gitkeep
+ambiente-vazio/shared/*
+!ambiente-vazio/shared/.gitkeep
+
+# JARs do Spark: baixe com ./baixar-jars.sh (o maior passa de 100 MB)
+spark-jars/*.jar
+spark-jars/*.part
+
+.env

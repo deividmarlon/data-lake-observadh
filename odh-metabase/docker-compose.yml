@@ -1,0 +1,85 @@
+# Metabase para os cruzamentos da camada Clean do Data Lake ObservaDH.
+#
+# Fica em um compose separado do odh-data-integration e se liga à rede dele para
+# enxergar o ClickHouse pelo nome do serviço ("clickhouse"). Por isso o
+# odh-data-integration precisa estar no ar antes: a rede é criada por ele.
+#
+#   docker compose up -d
+#   python3 scripts/criar_dashboard.py
+#
+# Metabase em http://localhost:3000
+
+services:
+  metabase-db:
+    # Banco de aplicação do Metabase (usuários, perguntas, dashboards).
+    # Não guarda dados do Data Lake.
+    image: postgres:16
+    container_name: metabase-db
+    environment:
+      POSTGRES_DB: metabase
+      POSTGRES_USER: metabase
+      POSTGRES_PASSWORD: ${MB_DB_PASS:-metabase}
+    volumes:
+      - metabase-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U metabase -d metabase"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - metabase
+
+  metabase:
+    # O driver do ClickHouse vem embutido no Metabase desde a versão 54:
+    # não precisa baixar plugin.
+    image: metabase/metabase:${MB_VERSION:-latest}
+    container_name: metabase
+    depends_on:
+      metabase-db:
+        condition: service_healthy
+    ports:
+      - "${MB_PORT:-3000}:3000"
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: metabase-db
+      MB_DB_PORT: 5432
+      MB_DB_DBNAME: metabase
+      MB_DB_USER: metabase
+      MB_DB_PASS: ${MB_DB_PASS:-metabase}
+      JAVA_TIMEZONE: America/Sao_Paulo
+      MB_ANON_TRACKING_ENABLED: "false"
+      # O ClickHouse está numa rede privada do Docker (172.x). Self-hosted já
+      # libera por padrão; fica explícito para não depender do padrão da versão.
+      MB_WAREHOUSE_ALLOWED_NETWORKS: allow-private
+      # Mapa das UFs lido do volume, sem internet. Na v0.65 o Metabase só aceita GeoJSON por
+      # URL pública (rede privada é recusada) ou por arquivo no classpath do Java. A pasta
+      # geojson/ é montada em /odh-classpath/odh-geojson e /odh-classpath entra no classpath
+      # pelo -Xbootclasspath/a (funciona com o "java -jar" da imagem). O script registra o
+      # mapa com o caminho relativo "odh-geojson/brasil-uf.json".
+      MB_ALLOW_CLASSPATH_GEOJSON: "true"
+      JAVA_OPTS: "-Xbootclasspath/a:/odh-classpath"
+    volumes:
+      - ./geojson:/odh-classpath/odh-geojson:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail -s http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - metabase
+      - odh
+
+volumes:
+  metabase-db:
+
+networks:
+  metabase: {}
+  odh:
+    # Rede criada pelo compose do odh-data-integration ("airflow-net").
+    # O Docker prefixa com o nome da pasta do projeto: confira com
+    #   docker network ls | grep airflow-net
+    external: true
+    name: ${ODH_NETWORK:-odh-data-integration_airflow-net}

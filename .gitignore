@@ -1,0 +1,26 @@
+# ---- segredos: nunca versionar ----
+.env
+!.env.example
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+venv/
+
+# ---- odh-data-integration: gerados em execução (as pastas ficam, o conteúdo não) ----
+odh-data-integration/logs/*
+odh-data-integration/shared/*
+odh-data-integration/ambiente-vazio/logs/*
+odh-data-integration/ambiente-vazio/shared/*
+!odh-data-integration/**/.gitkeep
+odh-data-integration/apps/
+
+# JARs do Spark: baixe com odh-data-integration/baixar-jars.sh
+# (o aws-java-sdk-bundle tem ~280 MB, acima do limite de 100 MB do GitHub)
+odh-data-integration/spark-jars/*.jar
+odh-data-integration/spark-jars/*.part
+
+# ---- sistema ----
+.DS_Store
+Thumbs.db

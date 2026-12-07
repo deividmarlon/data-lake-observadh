@@ -1,0 +1,88 @@
+COLINHA - CONEXOES E ENDERECOS
+ODH Data Integration
+
+Login em tudo:  usuario usuariooficina  /  senha usuariooficina
+
+
+=====================================================================
+                    VAZIO                        EXECUTADO
+=====================================================================
+Airflow             http://localhost:8090        http://localhost:8080
+MinIO (console)     http://localhost:9011        http://localhost:9001
+MinIO (API S3)      localhost:9010               localhost:9000
+ClickHouse (play)   http://localhost:8133/play   http://localhost:8123/play
+Spark Master (UI)   http://localhost:8091        http://localhost:8081
+Spark Master        spark://localhost:7087       spark://localhost:7077
+Postgres            localhost:5444               localhost:5434
+Flower (*)          http://localhost:5565        http://localhost:5555
+
+(*) Flower so sobe com --profile flower
+
+
+---------------------------------------------------------------------
+POSTGRES - banco de controle (DBeaver ou similar)
+---------------------------------------------------------------------
+Host:     localhost
+Porta:    5444 (vazio)  /  5434 (executado)
+Banco:    odh_db_local
+Schema:   data_lake_control
+Usuario:  usuariooficina
+Senha:    usuariooficina
+
+Tabelas:  source_index, layer_index        (ja vem preenchidas)
+          raw_layer_control
+          standard_layer_control
+          clean_layer_control
+
+Metadados do Airflow ficam no banco "airflow", mesmo servidor.
+
+
+---------------------------------------------------------------------
+CLICKHOUSE - camada Clean
+---------------------------------------------------------------------
+Host:     localhost
+Porta:    8133 (vazio)  /  8123 (executado)   (HTTP)
+Banco:    odh
+Usuario:  usuariooficina
+Senha:    usuariooficina
+
+Consulta rapida:  SHOW TABLES FROM odh
+
+
+---------------------------------------------------------------------
+MINIO - camadas Raw e Standard
+---------------------------------------------------------------------
+Console:  http://localhost:9011 (vazio)  /  http://localhost:9001 (executado)
+Buckets:  data-lake-raw
+          data-lake-standard
+
+
+---------------------------------------------------------------------
+DAGS DA SINAN (despausar as 4 no vazio)
+---------------------------------------------------------------------
+fonte_04_SINAN_dag_00_pipeline   <- dar play nesta
+fonte_04_SINAN_dag_01_raw
+fonte_04_SINAN_dag_02_standard
+fonte_04_SINAN_dag_03_clean
+
+
+---------------------------------------------------------------------
+COMANDOS (rodar na pasta do projeto)
+---------------------------------------------------------------------
+VAZIO
+  subir      docker compose -f docker-compose-vazio.yaml up -d
+  status     docker compose -f docker-compose-vazio.yaml ps
+  derrubar   docker compose -f docker-compose-vazio.yaml down
+  zerar      docker compose -f docker-compose-vazio.yaml down -v
+             + apagar a pasta ambiente-vazio/
+
+EXECUTADO
+  subir      docker compose up -d
+  status     docker compose ps
+  derrubar   docker compose down
+
+MEMORIA
+  docker stats
+
+ATENCAO: nunca rodar "down -v" sem o -f docker-compose-vazio.yaml.
+         Sem o -f, apaga os dados do ambiente executado.

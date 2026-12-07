@@ -1,0 +1,2 @@
+script_.*\.py
+^utils/

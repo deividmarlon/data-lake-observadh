@@ -1,0 +1,480 @@
+x-airflow-common: &airflow-common
+  image: ${AIRFLOW_IMAGE_NAME:-extending_airflow:latest}
+  build: .
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${DB_CONTROL_USER:-airflow}:${DB_CONTROL_PASSWORD:-airflow}@postgres/airflow
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${DB_CONTROL_USER:-airflow}:${DB_CONTROL_PASSWORD:-airflow}@postgres/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${DB_CONTROL_USER:-airflow}:${DB_CONTROL_PASSWORD:-airflow}@postgres/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-odh-oficina-chave-local}
+    AIRFLOW_UID: ${AIRFLOW_UID:-50000}
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: '300'
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: '600'
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: '1'
+    AIRFLOW__CELERY__WORKER_CONCURRENCY: '4'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+    
+    _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+    - /tmp/airbyte_local:/tmp/airbyte_local
+    - ${AIRFLOW_PROJ_DIR:-.}/shared:/opt/shared
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:13
+    environment:
+      POSTGRES_USER: ${DB_CONTROL_USER:-airflow}
+      POSTGRES_PASSWORD: ${DB_CONTROL_PASSWORD:-airflow}
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    ports:
+      - 5434:5432
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${DB_CONTROL_USER:-airflow}"]
+      interval: 5s
+      retries: 5
+    restart: "no"
+    networks:
+      - airflow-net
+
+  db-migrate:
+    image: postgres:13
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_CONTROL_HOST: postgres
+      DB_CONTROL_PORT: "5432"
+      DB_CONTROL_USER: ${DB_CONTROL_USER:-airflow}
+      DB_CONTROL_PASSWORD: ${DB_CONTROL_PASSWORD:-airflow}
+      DB_CONTROL_NAME: ${DB_CONTROL_NAME:-${DB_NAME:-odh_db}}
+      PGSSLMODE: disable
+    volumes:
+      - ./migrations:/migrations:ro
+    entrypoint: ["/bin/bash", "-lc"]
+    command: "/migrations/run.sh"
+    networks:
+      - airflow-net
+
+  redis:
+    image: redis:latest
+    expose:
+      - 6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 30s
+      retries: 50
+    restart: "no"
+    networks:
+      - airflow-net
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - 8080:8080
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: "no"
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+      - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+      - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+      - /tmp/airbyte_local:/tmp/airbyte_local
+      - ${AIRFLOW_PROJ_DIR:-.}/dags/cleansed:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jars:/opt/spark-jars:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jobs:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/shared:/opt/shared
+    env_file:
+      - .env
+    networks:
+      - airflow-net
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"',
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: "no"
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    networks:
+      - airflow-net
+
+  airflow-worker:
+    <<: *airflow-common
+    hostname: airflow-worker
+    command: celery worker --celery-hostname airflow-worker
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: "no"
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+      - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+      - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+      - /tmp/airbyte_local:/tmp/airbyte_local
+      - ${AIRFLOW_PROJ_DIR:-.}/dags/cleansed:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jars:/opt/spark-jars:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jobs:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/shared:/opt/shared
+    deploy:
+      resources:
+        limits:
+          memory: 8GB
+        reservations:
+          memory: 6GB
+    networks:
+      - airflow-net
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"',
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: "no"
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    networks:
+      - airflow-net
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        function ver() {
+          printf "%04d%04d%04d%04d" $${1//./ }
+        }
+        airflow_version=$$(AIRFLOW__LOGGING__LOGGING_LEVEL=INFO && gosu airflow airflow version)
+        airflow_version_comparable=$$(ver $${airflow_version})
+        min_airflow_version=0
+        min_airflow_version_comparable=$$(ver $${min_airflow_version})
+        if (( airflow_version_comparable < min_airflow_version_comparable )); then
+          echo
+          echo -e "\033[1;31mERROR!!!: Too old Airflow version $${airflow_version}!\e[0m"
+          echo "The minimum Airflow version supported: $${min_airflow_version}. Only use this or higher!"
+          echo
+          exit 1
+        fi
+        if [[ -z "${AIRFLOW_UID}" ]]; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: AIRFLOW_UID not set!\e[0m"
+          echo "If you are on Linux, you SHOULD follow the instructions below to set "
+          echo "AIRFLOW_UID environment variable, otherwise files will be owned by root."
+          echo "For other operating systems you can get rid of the warning with manually created .env file:"
+          echo "    See: https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#setting-the-right-airflow-user"
+          echo
+        fi
+        one_meg=1048576
+        mem_available=$$(($$(getconf _PHYS_PAGES) * $$(getconf PAGE_SIZE) / one_meg))
+        cpus_available=$$(grep -cE 'cpu[0-9]+' /proc/stat)
+        disk_available=$$(df / | tail -1 | awk '{print $$4}')
+        warning_resources="false"
+        if (( mem_available < 4000 )) ; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough memory available for Docker.\e[0m"
+          echo "At least 4GB of memory required. You have $$(numfmt --to iec $$((mem_available * one_meg)))"
+          echo
+          warning_resources="true"
+        fi
+        if (( cpus_available < 2 )); then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough CPUS available for Docker.\e[0m"
+          echo "At least 2 CPUs recommended. You have $${cpus_available}"
+          echo
+          warning_resources="true"
+        fi
+        if (( disk_available < one_meg * 10 )); then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough Disk space available for Docker.\e[0m"
+          echo "At least 10 GBs recommended. You have $$(numfmt --to iec $$((disk_available * 1024)))"
+          echo
+          warning_resources="true"
+        fi
+        if [[ $${warning_resources} == "true" ]]; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: You have not enough resources to run Airflow (see above)!\e[0m"
+          echo "Please follow the instructions to increase amount of resources available:"
+          echo "   https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#before-you-begin"
+          echo
+        fi
+        mkdir -p /sources/logs /sources/dags /sources/plugins /sources/shared
+        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins,shared}
+        /entrypoint airflow db upgrade
+
+        airflow connections add 'my_spark_conn' \
+            --conn-type 'spark' \
+            --conn-host 'spark://spark-master' \
+            --conn-port '7077' \
+            --conn-extra '{"deploy_mode": "client", "spark_binary": "spark-submit"}' || true
+
+        echo "Conexão my_spark_conn processada com sucesso no banco."
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_UPGRADE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+      _PIP_ADDITIONAL_REQUIREMENTS: ""
+    user: "0:0"
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}:/sources
+    env_file:
+      - .env
+    networks:
+      - airflow-net
+
+  airflow-cli:
+    <<: *airflow-common
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+    networks:
+      - airflow-net
+
+  flower:
+    <<: *airflow-common
+    command: celery flower
+    profiles:
+      - flower
+    ports:
+      - 5555:5555
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:5555/"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: "no"
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    networks:
+      - airflow-net
+
+  spark-master:
+    build:
+      context: .
+      dockerfile: Dockerfile-spark
+    environment:
+      - MINIO_URL=${MINIO_URL}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
+      - MINIO_BUCKET_STANDARD=${MINIO_BUCKET_STANDARD}
+      - SPARK_MODE=master
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_MASTER_WEBUI_PORT=8081
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "7077:7077"
+      - "8081:8081"
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/apps:/opt/spark-apps
+      - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/spark-data
+      - ${AIRFLOW_PROJ_DIR:-.}/dags/cleansed:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jars:/opt/spark-jars:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/dags:/usr/local/airflow/dags
+      - ${AIRFLOW_PROJ_DIR:-.}/include:/usr/local/airflow/include
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jobs:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/shared:/opt/shared
+    user: "${AIRFLOW_UID:-50000}:0"
+    networks:
+      - airflow-net
+
+  spark-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile-spark
+    environment:
+      - MINIO_URL=${MINIO_URL}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
+      - MINIO_BUCKET_STANDARD=${MINIO_BUCKET_STANDARD}
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=4G
+      - SPARK_WORKER_CORES=2
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+      - SPARK_HADOOP_fs_s3a_connection_timeout=60000
+      - SPARK_HADOOP_fs_s3a_connection_establish_timeout=60000
+      - SPARK_HADOOP_fs_s3a_attempts_maximum=10
+    deploy:
+      replicas: 2
+    depends_on:
+      - spark-master
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/apps:/opt/spark-apps
+      - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/spark-data
+      - ${AIRFLOW_PROJ_DIR:-.}/dags/cleansed:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jars:/opt/spark-jars:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/dags:/usr/local/airflow/dags
+      - ${AIRFLOW_PROJ_DIR:-.}/include:/usr/local/airflow/include
+      - ${AIRFLOW_PROJ_DIR:-.}/spark-jobs:/opt/spark-apps:ro
+      - ${AIRFLOW_PROJ_DIR:-.}/shared:/opt/shared
+    user: "${AIRFLOW_UID:-50000}:0"
+    networks:
+      - airflow-net
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    container_name: clickhouse
+    ports:
+      - "8123:8123"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-odh}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-airflow}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-airflow}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - airflow-net
+
+  minio:
+    image: odh-minio:RELEASE.2025-10-15T17-29-55Z
+    build:
+      context: .
+      dockerfile: Dockerfile-minio
+    container_name: minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: "no"
+    networks:
+      - airflow-net
+
+  minio-init:
+    image: ${AIRFLOW_IMAGE_NAME:-extending_airflow:latest}
+    build: .
+    depends_on:
+      minio:
+        condition: service_healthy
+    env_file:
+      - .env
+    entrypoint: ["python", "/opt/minio-init/create_buckets.py"]
+    volumes:
+      - ./infra/minio:/opt/minio-init:ro
+    restart: "no"
+    networks:
+      - airflow-net
+
+volumes:
+  postgres-db-volume:
+  spark-data:
+  clickhouse-data:
+  minio-data:
+  shared:
+    driver: local
+networks:
+  airflow-net:

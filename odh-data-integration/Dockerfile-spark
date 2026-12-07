@@ -1,0 +1,27 @@
+FROM bitnamilegacy/spark:4.0.0
+
+USER root
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    wget \
+    ca-certificates \
+    xz-utils \
+    tar \
+    openjdk-17-jre-headless \
+    p7zip-full \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ARG SEVENZIP_VER=2501
+RUN set -eux; \
+    wget -qO /tmp/7zip.tar.xz "https://www.7-zip.org/a/7z${SEVENZIP_VER}-linux-x64.tar.xz"; \
+    mkdir -p /opt/7zip; \
+    tar -xf /tmp/7zip.tar.xz -C /opt/7zip; \
+    ln -sf /opt/7zip/7zz /usr/local/bin/7zz; \
+    rm -f /tmp/7zip.tar.xz; \
+    /usr/local/bin/7zz | head -n 2
+
+RUN pip install --no-cache-dir minio psycopg2-binary
+RUN pip install clickhouse-connect
+
+USER 1001
